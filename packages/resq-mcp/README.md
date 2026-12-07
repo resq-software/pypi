@@ -14,7 +14,7 @@
   limitations under the License.
 -->
 
-# ResQ MCP: Disaster Response Intelligence for AI
+# ResQ MCP Server
 
 [![CI](https://img.shields.io/github/actions/workflow/status/resq-software/pypi/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/resq-software/pypi/actions)
 [![PyPI](https://img.shields.io/pypi/v/resq-mcp?style=flat-square)](https://pypi.org/project/resq-mcp/)
@@ -22,14 +22,7 @@
 [![GHCR](https://img.shields.io/badge/ghcr.io-resq--software%2Fmcp-blue?style=flat-square)](https://github.com/resq-software/pypi/pkgs/container/mcp)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square)](./LICENSE)
 
-A production-ready Model Context Protocol (MCP) server that connects AI agents to the ResQ platform's robotics, physics simulations, and disaster telemetry.
-
-### Key Features
-
-- **Drone Fleet Command** — Real-time telemetry, sector scanning, and autonomous swarm deployment via the Hybrid Coordination Engine (HCE).
-- **Predictive Intelligence** — Probabilistic disaster forecasting and sector-level vulnerability mapping (PDIE).
-- **Digital Twin Simulations** — Physics-based RL optimization strategies for incident response (DTSOP).
-- **Safe-Mode Execution** — Built-in protection prevents destructive platform mutations by default.
+A Model Context Protocol (MCP) server; its tools currently return simulated data for development and testing.
 
 ### Requirements
 
