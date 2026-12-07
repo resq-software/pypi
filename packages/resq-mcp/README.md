@@ -22,7 +22,7 @@
 [![GHCR](https://img.shields.io/badge/ghcr.io-resq--software%2Fmcp-blue?style=flat-square)](https://github.com/resq-software/pypi/pkgs/container/mcp)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square)](./LICENSE)
 
-A Model Context Protocol (MCP) server; its tools currently return simulated data for development and testing.
+A Model Context Protocol (MCP) server. By default its tools return simulated data for development and testing; setting `RESQ_FLEET_API_URL` points the drone tools at a fleet API instead.
 
 ### Requirements
 
