@@ -1,0 +1,33 @@
+# osv-scanner accept list for resq-agent.
+#
+# orjson is in this lockfile only as a transitive dependency of the LangGraph
+# and LangSmith SDKs. No module in this repository imports or calls it.
+#
+# Four advisories were published against orjson and NONE of them has a patched
+# release. Every one is open-ended at the top of its range -- they all cover
+# `<= 3.13.0` -- and 3.13.0 is the newest version upstream has shipped
+# (released 2026-10-07). There is no version to bump to, so the only choices
+# are dropping the SDKs or accepting these until upstream publishes a fix.
+#
+# Do not extend the date below without re-checking: if an orjson newer than
+# 3.13.0 exists by then, delete this file and re-lock instead.
+
+[[IgnoredVulns]]
+id = "GHSA-x24x-6cph-g679"
+ignoreUntil = 2027-02-23
+reason = "CVSS 9.8, compact serializer can write past the output buffer when closing nested structures. No patched release: vulnerable >= 3.10.6, <= 3.13.0, and 3.13.0 is the latest. Transitive via the LangGraph/LangSmith SDKs; not called by this repository."
+
+[[IgnoredVulns]]
+id = "GHSA-gxwc-9pfr-x84p"
+ignoreUntil = 2027-02-23
+reason = "CVSS 8.4, heap buffer overflow in orjson.dumps() when serializing certain strings. No patched release: vulnerable >= 3.12.0, <= 3.13.0, and 3.13.0 is the latest. Transitive via the LangGraph/LangSmith SDKs; not called by this repository."
+
+[[IgnoredVulns]]
+id = "GHSA-8w9h-qcf8-jg86"
+ignoreUntil = 2027-02-23
+reason = "CVSS 8.2, wrong JSON object key can be reused after a hash collision. No patched release: vulnerable >= 2.0.10, <= 3.13.0, and 3.13.0 is the latest. Transitive via the LangGraph/LangSmith SDKs; not called by this repository."
+
+[[IgnoredVulns]]
+id = "GHSA-xx49-6mph-j9xm"
+ignoreUntil = 2027-02-23
+reason = "CVSS 6.8, use-after-free in orjson.loads() when decoding a released memoryview. No patched release: vulnerable >= 3.5.0, <= 3.13.0, and 3.13.0 is the latest. Transitive via the LangGraph/LangSmith SDKs; not called by this repository."
