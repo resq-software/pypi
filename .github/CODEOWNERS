@@ -1,2 +1,13 @@
+# The owner is a team, not a named account. GitHub will not let an author
+# approve their own pull request, so a lone code owner who opens all of them
+# makes `require_code_owner_review` satisfiable by nobody, and the gate then
+# passes with no review at all instead of blocking. With a team, GitHub
+# requests the team minus the author, and any other member's approval
+# satisfies the rule.
+#
+# The team must keep write access to this repository. Without it GitHub drops
+# the rule and the gate quietly stops applying -- it does not fail loudly.
+# `GET /repos/{owner}/{repo}/codeowners/errors?ref=<ref>` is what reports it.
+
 # Default owner for everything not matched by a more specific rule.
-*  @WomB0ComB0
+*  @resq-software/code-owners
