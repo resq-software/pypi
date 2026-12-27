@@ -1,5 +1,5 @@
 <!--
-  Copyright 2026 ResQ
+  Copyright 2026 ResQ Systems, Inc.
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -552,10 +552,10 @@ Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
 
 ### Features
 
-- **ci**: Inbound sync — create PR in resQ monorepo on push to main
+- **ci**: Inbound sync — create PR in the internal source repository on push to main
   ([`7feb7c6`](https://github.com/resq-software/pypi/commit/7feb7c6393b4172a22e03c60dc642055914275f0))
 
-Requires SYNC_TOKEN secret with repo write access to resq-software/resQ.
+Requires SYNC_TOKEN secret with repo write access to the internal source repository.
 
 Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
 
