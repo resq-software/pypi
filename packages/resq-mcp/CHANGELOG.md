@@ -121,7 +121,7 @@ Bumps the actions-minor-patch group with 1 update:
 
 Updates `pascalgn/size-label-action` from 0.5.5 to 0.5.7 - [Release
   notes](https://github.com/pascalgn/size-label-action/releases) -
-  [Commits](https://github.com/pascalgn/size-label-action/compare/f8edde36b3be04b4f65dcfead05dc8691b374348...56b489b027932ec0cf60438a1a5f1a19c8fc71ff)
+  [Commits](https://github.com/pascalgn/size-label-action/compare/f8edde3...56b489b)
 
 --- updated-dependencies: - dependency-name: pascalgn/size-label-action dependency-version: 0.5.7
 
