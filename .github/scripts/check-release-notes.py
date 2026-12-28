@@ -42,19 +42,49 @@ PROSE = [
     re.compile(r"\bAI\b"),
 ]
 
-INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+# A code span opens and closes with backtick runs of the same length; a run
+# with no partner of its own length is literal text (CommonMark 6.1). The
+# lookarounds keep a longer run from matching as a shorter one, so "``x`"
+# stays prose.
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")
+
+# A fence is three or more backticks or tildes. A backtick fence's info string
+# cannot contain a backtick, so "```x```" is a code span, not a fence.
+FENCE = re.compile(r"\s*(`{3,}|~{3,})(.*)")
+
+
+def _opens(line: str) -> str:
+    """Return the fence that `line` opens, or "" when it opens none."""
+    m = FENCE.fullmatch(line)
+    if not m or (m.group(1)[0] == "`" and "`" in m.group(2)):
+        return ""
+    return m.group(1)
+
+
+def _closes(line: str, fence: str) -> bool:
+    """Whether `line` closes a block opened by `fence`.
+
+    Only a run of the same character, at least as long, with nothing after
+    it, closes the block; a shorter run inside it is part of the code.
+    """
+    run = line.strip()
+    return len(run) >= len(fence) and run == fence[0] * len(run)
 
 
 def prose_lines(text: str) -> list[str]:
     """Return the lines of `text` with code spans and fenced blocks blanked."""
     lines: list[str] = []
-    fenced = False
+    fence = ""  # the opening fence while inside a fenced block
     for line in text.splitlines():
-        if line.lstrip().startswith("```"):
-            fenced = not fenced
+        if fence:
+            if _closes(line, fence):
+                fence = ""
             lines.append("")
-            continue
-        lines.append("" if fenced else INLINE_CODE.sub(" ", line))
+        elif opened := _opens(line):
+            fence = opened
+            lines.append("")
+        else:
+            lines.append(INLINE_CODE.sub(" ", line))
     return lines
 
 

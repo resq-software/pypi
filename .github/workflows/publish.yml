@@ -75,6 +75,8 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
           INPUT_PACKAGE: ${{ inputs.package }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -107,7 +109,16 @@ jobs:
                       return False
                   raise
 
+          def github_release(tag):
+              found = subprocess.run(["gh", "release", "view", tag], capture_output=True, text=True)
+              return found.returncode == 0
+
           if os.environ["EVENT"] == "workflow_dispatch":
+              # The input promises the version on main. Started from another
+              # branch, this would read that branch's version and history.
+              if os.environ["GITHUB_REF"] != "refs/heads/main":
+                  print(f"::error title=release::run this workflow from main, not {os.environ['GITHUB_REF']}")
+                  sys.exit(1)
               candidates = [os.environ["INPUT_PACKAGE"]]
           else:
               before = os.environ["BEFORE"]
@@ -144,7 +155,15 @@ jobs:
                   print(f"::error title=release::{tag} already points at {tagged}, not {sha}")
                   sys.exit(1)
               if on_pypi(pkg, version):
-                  print(f"::notice title=release::{pkg} {version} is already on PyPI; nothing to do")
+                  # A fresh run would rebuild dists that differ byte for byte
+                  # from the ones on PyPI, so a missing GitHub release is
+                  # finished from the run that uploaded, not from here.
+                  if github_release(tag):
+                      print(f"::notice title=release::{pkg} {version} is already on PyPI; nothing to do")
+                  else:
+                      print(f"::warning title=release::{pkg} {version} is on PyPI but has no GitHub "
+                            f"release; use 'Re-run failed jobs' on the run that uploaded it, which "
+                            f"still holds its dists, SBOM and notes")
                   continue
               releases.append({"package": pkg, "version": version, "tag": tag, "sha": sha})
 
@@ -171,6 +190,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.release.sha }}
+          # The whole history, so the release notes step can read the commit
+          # this run started on as well as the release commit.
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -201,19 +223,23 @@ jobs:
 
       # The GitHub release body. A reviewed file at
       # packages/<pkg>/release-notes/<version>.md wins; without one, the body
-      # is this version's section of the package changelog. Either way the
-      # body is checked here, before anything is uploaded, by
-      # .github/scripts/check-release-notes.py: no repository-at-commit
-      # references anywhere, and no denied or style-listed terms in prose
-      # outside backticks. The log reports line numbers only, never the text.
+      # is this version's section of the package changelog. The dists come
+      # from the release commit, but the reviewed file is read from the commit
+      # this run started on, so a file added on main after a failed check is
+      # used by the next manual run. Either way the body is checked here,
+      # before anything is uploaded, by .github/scripts/check-release-notes.py:
+      # no repository-at-commit references anywhere, and no denied terms in
+      # prose outside code. The log reports line numbers only, never the text.
       - name: Prepare the release notes
+        env:
+          NOTES_REF: ${{ github.sha }}
         run: |
           set -euo pipefail
           curated="packages/${PKG}/release-notes/${VERSION}.md"
           mkdir -p notes
-          if [ -f "$curated" ]; then
-            cp "$curated" notes/notes.md
-            echo "release notes: ${curated}"
+          if git cat-file -e "${NOTES_REF}:${curated}" 2>/dev/null; then
+            git show "${NOTES_REF}:${curated}" > notes/notes.md
+            echo "release notes: ${curated} at ${NOTES_REF}"
           else
             awk -v h="## v${VERSION} " 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' \
               "packages/${PKG}/CHANGELOG.md" > notes/notes.md
@@ -224,7 +250,7 @@ jobs:
             exit 1
           fi
           if ! python3 .github/scripts/check-release-notes.py notes/notes.md; then
-            echo "::error title=release::the release notes for ${PKG} ${VERSION} contain text that must stay out of a public release body (lines above); add ${curated} without it"
+            echo "::error title=release::the release notes for ${PKG} ${VERSION} contain text that must stay out of a public release body (lines above); add ${curated} on main without it, then run this workflow by hand for ${PKG}"
             exit 1
           fi
 
@@ -320,7 +346,13 @@ jobs:
           SHA: ${{ matrix.release.sha }}
         run: |
           set -euo pipefail
-          if existing=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" --jq '.object.sha' 2>/dev/null); then
+          if ref=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha' 2>/dev/null); then
+            read -r type existing <<<"$ref"
+            # An annotated tag's ref names the tag object; compare its commit,
+            # as the plan job does.
+            if [ "$type" = tag ]; then
+              existing=$(gh api "repos/${REPO}/git/tags/${existing}" --jq '.object.sha')
+            fi
             if [ "$existing" = "$SHA" ]; then
               echo "${TAG} already points at ${SHA}"
               exit 0
