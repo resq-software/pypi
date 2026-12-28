@@ -1,4 +1,4 @@
-# Copyright 2026 ResQ
+# Copyright 2026 ResQ Systems, Inc.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -223,13 +223,27 @@ patch_tags = ["fix", "perf"]
 # that also matches third-party pins such as a pinned action and would drop
 # legitimate entries from the changelog.
 #
+# python-semantic-release applies these with `re.match` against the whole
+# commit message (10.7.0, changelog/release_history.py:
+# `pattern.match(commit_message)`), which only matches at the START of the
+# message. The pattern therefore begins with `.*`, and `(?s)` lets `.` cross
+# newlines so a reference in the body counts too. Without that prefix the
+# pattern only fit messages that begin with the organisation name, which no
+# commit does, so it excluded nothing.
+#
+# The commit ID may be abbreviated: a sync commit citing a 7-character ID
+# (git's default short form) reached a release section. 7 to 40 covers every
+# length git prints; the organisation anchor is what keeps third-party pins out.
+# Commits that bump the version are never excluded (the tool keeps them so the
+# reason for a release is not lost), so this only drops chore-level entries.
+#
 # Case-insensitive is safe here, unlike in a prose matcher: ordinary text does
-# not contain "<org>/<name>@<40 hex>". Only the organisation name appears
+# not contain "<org>/<name>@<hex>". Only the organisation name appears
 # below, which is already in every public URL in this repository. Single
 # quotes make it a TOML literal string, so the regex needs no escaping. This
 # affects changelog rendering only; version calculation is untouched.
 exclude_commit_patterns = [
-  '(?i)resq-software/[A-Za-z0-9_.-]+@[0-9a-f]{40}',
+  '(?is).*resq-software/[A-Za-z0-9_.-]+@[0-9a-f]{7,40}',
 ]
 
 [dependency-groups]
