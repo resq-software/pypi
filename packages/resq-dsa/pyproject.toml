@@ -1,3 +1,17 @@
+# Copyright 2026 ResQ Systems, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -31,6 +45,11 @@ Issues = "https://github.com/resq-software/pypi/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["src/resq_dsa"]
 
+# The sdist carries what is needed to build the wheel and nothing else:
+# no tests, changelog, .env.example, Dockerfile, lockfile or CI files.
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "README.md", "LICENSE", "pyproject.toml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
@@ -63,6 +82,15 @@ quiet = false
 color = true
 
 [tool.semantic_release]
+# One tag series per package. Both packages used to share `v{version}`, so
+# each read the other's tags and commits. The first tag in this series is a
+# baseline created by hand at this package's last release.
+tag_format = "resq-dsa-v{version}"
+commit_parser = "conventional-monorepo"
+# Stay on 0.x: a breaking change bumps the minor version (0.1.0 -> 0.2.0)
+# instead of jumping to 1.0.0. Leaving 0.x is a deliberate manual step.
+allow_zero_version = true
+major_on_zero = false
 version_toml = ["pyproject.toml:project.version"]
 branch = "main"
 changelog_file = "CHANGELOG.md"
@@ -73,6 +101,20 @@ commit_message = "chore(release): resq-dsa {version}"
 allowed_tags = ["feat", "fix", "perf", "refactor", "docs", "test", "chore"]
 minor_tags = ["feat"]
 patch_tags = ["fix", "perf"]
+# A commit counts for this package when it changes a file under this
+# directory, or when it changes none here but its scope starts `resq-dsa`.
+path_filters = ["."]
+scope_prefix = "resq-dsa"
+
+[tool.semantic_release.changelog]
+# Keep commits that name another repository at a commit (`<owner>/<repo>@<sha>`,
+# short or full SHA) out of the generated changelog. The same filter as
+# resq-mcp's; see the comment there. python-semantic-release matches from the
+# start of the message, hence the `(?is).*` prefix, and it never excludes a
+# commit that bumps the version.
+exclude_commit_patterns = [
+  '(?is).*(?<![A-Za-z0-9_.-])resq-software/[A-Za-z0-9_.-]+@[0-9a-f]{7,40}',
+]
 
 [dependency-groups]
 dev = [

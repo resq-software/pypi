@@ -104,6 +104,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/resq_mcp"]
 
+# The sdist carries what is needed to build the wheel and nothing else:
+# no tests, changelog, .env.example, Dockerfile, lockfile or CI files.
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "README.md", "LICENSE", "pyproject.toml"]
+
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
@@ -187,6 +192,11 @@ quiet = false
 color = true
 
 [tool.semantic_release]
+# One tag series per package. Both packages used to share `v{version}`, so
+# each read the other's tags and commits. The first tag in this series is a
+# baseline created by hand at this package's last release.
+tag_format = "resq-mcp-v{version}"
+commit_parser = "conventional-monorepo"
 version_toml = ["pyproject.toml:project.version"]
 branch = "main"
 changelog_file = "CHANGELOG.md"
@@ -197,6 +207,10 @@ commit_message = "chore(release): {version}"
 allowed_tags = ["feat", "fix", "perf", "refactor", "docs", "style", "test", "chore", "ci", "build"]
 minor_tags = ["feat"]
 patch_tags = ["fix", "perf"]
+# A commit counts for this package when it changes a file under this
+# directory, or when it changes none here but its scope starts `resq-mcp`.
+path_filters = ["."]
+scope_prefix = "resq-mcp"
 
 
 [tool.semantic_release.changelog]
@@ -234,6 +248,8 @@ patch_tags = ["fix", "perf"]
 # The commit ID may be abbreviated: a sync commit citing a 7-character ID
 # (git's default short form) reached a release section. 7 to 40 covers every
 # length git prints; the organisation anchor is what keeps third-party pins out.
+# The lookbehind makes that anchor start at a boundary, so an owner whose name
+# only ends in the organisation name (`not-<org>/x@<hex>`) does not match.
 # Commits that bump the version are never excluded (the tool keeps them so the
 # reason for a release is not lost), so this only drops chore-level entries.
 #
@@ -243,7 +259,7 @@ patch_tags = ["fix", "perf"]
 # quotes make it a TOML literal string, so the regex needs no escaping. This
 # affects changelog rendering only; version calculation is untouched.
 exclude_commit_patterns = [
-  '(?is).*resq-software/[A-Za-z0-9_.-]+@[0-9a-f]{7,40}',
+  '(?is).*(?<![A-Za-z0-9_.-])resq-software/[A-Za-z0-9_.-]+@[0-9a-f]{7,40}',
 ]
 
 [dependency-groups]

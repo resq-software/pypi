@@ -20,11 +20,9 @@
 # and merging that PR is what ships.
 #
 # SCOPE. This file only ever opens a pull request. It does not tag, publish,
-# or create a GitHub release, and it holds no registry credentials. Shipping
-# stays with publish.yml on `workflow_dispatch`, which works today. Wiring the
-# merge of a release PR straight through to publication is a deliberate
-# follow-up: a PyPI publish cannot be undone, so that step should land only
-# once this half has been observed working.
+# or create a GitHub release, and it holds no registry credentials. Merging
+# the PR starts publish.yml, which tags the merged commit and uploads from the
+# `pypi` environment; see that file's header.
 #
 # packages/resq-agent is intentionally absent. It has no
 # `[tool.semantic_release]` configuration and no job in publish.yml, so it is
@@ -67,6 +65,62 @@ jobs:
         with:
           python-version: "3.13"
 
+      # A merged release PR leaves its version on main until publish.yml tags
+      # it, which can wait on approval. Until that tag exists, semantic-release
+      # still measures from the previous tag and would propose the same version
+      # again, with a second changelog section. So no PR is opened while main
+      # holds a version that a per-package release commit set and that has no
+      # tag yet. A version set before per-package tags (resq-dsa's 1.3.4 came
+      # from the shared v* series) does not count as waiting.
+      # No tag at all in this package's tag_format means the baseline tag is
+      # missing: semantic-release would then propose 1.0.0, so the job fails.
+      - name: Check for a release waiting to publish
+        id: pending
+        env:
+          PKG: ${{ matrix.pkg }}
+        run: |
+          set -euo pipefail
+          last=$(cd "packages/${PKG}" && uv tool run --from 'python-semantic-release==10.7.0' \
+                   semantic-release version --print-last-released 2>/dev/null) || true
+          last="${last//[[:space:]]/}"
+          if [ -z "$last" ]; then
+            echo "::error title=release-pr::no ${PKG} release tag in its tag_format; create the baseline tag first" >&2
+            exit 1
+          fi
+          python3 - "$PKG" "$last" <<'PY'
+          import os, subprocess, sys, tomllib
+
+          pkg, last = sys.argv[1:]
+          path = f"packages/{pkg}/pyproject.toml"
+
+          def config_at(rev):
+              try:
+                  out = subprocess.run(["git", "show", f"{rev}:{path}"], check=True,
+                                       capture_output=True, text=True).stdout
+              except subprocess.CalledProcessError:
+                  return {}
+              return tomllib.loads(out)
+
+          def version_of(config):
+              return config.get("project", {}).get("version")
+
+          current = version_of(config_at("HEAD"))
+          waiting = False
+          if current != last:
+              shas = subprocess.run(["git", "log", "--format=%H", "--", path], check=True,
+                                    capture_output=True, text=True).stdout.split()
+              for sha in shas:
+                  config = config_at(sha)
+                  if version_of(config) == current and version_of(config_at(f"{sha}^")) != current:
+                      tag_format = config.get("tool", {}).get("semantic_release", {}).get("tag_format")
+                      waiting = tag_format == f"{pkg}-v{{version}}"
+                      break
+          if waiting:
+              print(f"{pkg} {current} is on main and not tagged yet (last tag {last}); not opening a release PR")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"waiting={'true' if waiting else 'false'}\n")
+          PY
+
       # Read-only. Measured against python-semantic-release 10.7.0 rather than
       # assumed: `--print` exits 0 whether or not a release is warranted, and
       # the "no release will be made" explanation goes to STDERR. So the only
@@ -77,6 +131,7 @@ jobs:
       # on stdout as if it were a version number.
       - name: Work out the next version
         id: next
+        if: steps.pending.outputs.waiting == 'false'
         env:
           PKG: ${{ matrix.pkg }}
         run: |
@@ -88,8 +143,7 @@ jobs:
           if [ -z "$next" ]; then
             echo "needed=false" >> "$GITHUB_OUTPUT"
             echo "no release warranted for ${PKG} at this commit"
-          elif printf '%s' "$next" \
-                 | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$'; then
+          elif grep -qE '^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$' <<<"$next"; then
             echo "version=${next}" >> "$GITHUB_OUTPUT"
             echo "needed=true" >> "$GITHUB_OUTPUT"
             echo "next version: ${next}"
@@ -129,9 +183,10 @@ jobs:
             **${{ steps.next.outputs.version }}**.
 
             Merging this PR lands the version bump and changelog on `main`
-            through the normal protected-branch policy. It does **not** publish
-            on its own — run the `Release` workflow (`publish.yml`) afterwards
-            to tag, attest and publish.
+            through the normal protected-branch policy. The merge starts the
+            `Release` workflow (`publish.yml`), which builds and attests the
+            release, then tags and uploads it from the `pypi` environment once
+            publishing is enabled and approved.
 
             Generated by `release-pr.yml`; see that file's header for why
             release preparation goes through a PR in this repo.
