@@ -1,127 +1,280 @@
+# Copyright 2026 ResQ Systems, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Release: tag and publish a package when its release PR merges.
+#
+# HOW A RELEASE HAPPENS
+#   1. release-pr.yml opens "chore(release): <pkg> <version>" with the version
+#      bump and changelog. Merging that PR is the only way a version reaches
+#      main.
+#   2. The merge changes packages/<pkg>/pyproject.toml, which starts this
+#      workflow. It finds the release commit, builds it, checks the dists,
+#      and attests them.
+#   3. The publish job runs in the `pypi` environment. It tags the release
+#      commit `<pkg>-v<version>` through the API, uploads to PyPI, and the
+#      next job creates the GitHub release.
+#
+# Nothing here pushes a commit. The tag is a ref created at the merged
+# commit, so the default-branch ruleset (changes by PR only) never applies.
+#
+# CONSTRAINTS THIS LAYOUT FOLLOWS
+#   - A tag or release created with GITHUB_TOKEN starts no other workflow.
+#     Build, tag, upload and release therefore all happen in this one run, and
+#     api-docs.yml is started with workflow_dispatch, the one event
+#     GITHUB_TOKEN can start.
+#   - PyPI trusted publishing matches this file's name (publish.yml) and the
+#     `pypi` environment. Renaming either stops uploads until the publisher
+#     entry on PyPI is changed to match.
+#   - No tag ruleset exists (checked 2026-12-26). If one is added that covers
+#     `resq-*-v*`, GITHUB_TOKEN must be allowed to create those tags, or the
+#     tag step fails. It runs before the upload, so nothing reaches PyPI.
+#   - Uploading is off until the repository variable PYPI_PUBLISH_ENABLED is
+#     "true". Without it, a merged release PR is built, checked and attested,
+#     and the run stops there.
+#   - The Docker image push is not part of this flow.
+
 name: Release
 
-# Manual-only trigger.
-#
-# `python-semantic-release` needs to push the version-bump commit and
-# tag back to `main`. The `default-branch-baseline` ruleset on this
-# repo requires every change to `main` to come through a pull request
-# (bypass mode is `pull_request`, so even bypass actors must use a PR).
-# Direct pushes from the Actions GITHUB_TOKEN — including the bot's
-# release commit — are rejected with `GH013: Repository rule
-# violations`. Keeping `push: branches: [main]` on this trigger
-# therefore caused every commit to fail the `Release` workflow.
-#
-# Options for restoring automatic releases on push:
-#   1. Add a dedicated GitHub App / `resq-sw` PAT to `bypass_actors` on
-#      ruleset 15191038 with `bypass_mode: always`, then wire its token
-#      into `mcp-release` / `dsa-release` checkouts and the
-#      `python-semantic-release` action.
-#   2. Restructure to a PR-based release flow: run semantic-release
-#      with `commit: false, push: false` to compute the version, then
-#      open a release PR via `peter-evans/create-pull-request` so the
-#      bump merges through the protected-branch policy normally.
-#
-# Until one of those lands, dispatch this workflow manually from the
-# Actions tab (or via `gh workflow run Release.yml`) when you want to
-# cut a release.
 on:
+  push:
+    branches: [main]
+    paths:
+      - packages/resq-mcp/pyproject.toml
+      - packages/resq-dsa/pyproject.toml
   workflow_dispatch:
+    inputs:
+      package:
+        description: Release the version this package has on main (to finish a release whose upload failed)
+        required: true
+        type: choice
+        options: [resq-mcp, resq-dsa]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-
-  # ━━━ resq-mcp ━━━
-
-  mcp-release:
-    name: "mcp: Semantic Release"
+  plan:
+    name: Find releases
     runs-on: ubuntu-latest
-    concurrency: release-mcp
     permissions:
-      contents: write
+      contents: read
     outputs:
-      released: ${{ steps.release.outputs.released }}
-      version: ${{ steps.release.outputs.version }}
-      tag: ${{ steps.release.outputs.tag }}
+      releases: ${{ steps.find.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0 # history and tags: the release commit and any existing tag
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          python-version: "3.13"
+      # A package is released when this push changed its version, the commit
+      # that set the version is a release PR's ("chore(release): <pkg>
+      # <version>"), and PyPI does not have that version yet. A version
+      # changed any other way is reported and left alone.
+      - name: Find the release commits
+        id: find
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          INPUT_PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys, tomllib, urllib.error, urllib.request
 
-      - name: Python Semantic Release
-        id: release
-        uses: python-semantic-release/python-semantic-release@b700dbeb1f431a0fcc30a79f3f0869407fe07278 # v10.7.0
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          directory: packages/resq-mcp
+          PACKAGES = ("resq-mcp", "resq-dsa")
 
-  mcp-build:
-    name: "mcp: Build"
-    needs: mcp-release
-    if: needs.mcp-release.outputs.released == 'true'
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+          def version_at(rev, path):
+              try:
+                  return tomllib.loads(git("show", f"{rev}:{path}"))["project"]["version"]
+              except subprocess.CalledProcessError:
+                  return None
+
+          def release_commit(path, version):
+              # The newest commit that changed the version to `version`.
+              for sha in git("log", "--format=%H", "--", path).splitlines():
+                  if version_at(sha, path) == version and version_at(f"{sha}^", path) != version:
+                      return sha
+              return None
+
+          def on_pypi(pkg, version):
+              try:
+                  with urllib.request.urlopen(f"https://pypi.org/pypi/{pkg}/{version}/json", timeout=30):
+                      return True
+              except urllib.error.HTTPError as err:
+                  if err.code == 404:
+                      return False
+                  raise
+
+          if os.environ["EVENT"] == "workflow_dispatch":
+              candidates = [os.environ["INPUT_PACKAGE"]]
+          else:
+              before = os.environ["BEFORE"]
+              candidates = [
+                  p for p in PACKAGES
+                  if version_at(before, f"packages/{p}/pyproject.toml")
+                  != version_at("HEAD", f"packages/{p}/pyproject.toml")
+              ]
+
+          releases = []
+          for pkg in candidates:
+              path = f"packages/{pkg}/pyproject.toml"
+              version = version_at("HEAD", path)
+              sha = release_commit(path, version)
+              subject = git("log", "-1", "--format=%s", sha) if sha else ""
+              if not subject.startswith(f"chore(release): {pkg} {version}"):
+                  print(f"::warning title=release::{pkg} {version} was not set by a release PR "
+                        f"(commit subject {subject!r}); not releasing it")
+                  continue
+              # Release commits from before per-package tags (the shared v*
+              # series) computed their versions from both packages' history.
+              config = tomllib.loads(git("show", f"{sha}:{path}"))
+              tag_format = config.get("tool", {}).get("semantic_release", {}).get("tag_format")
+              if tag_format != f"{pkg}-v{{version}}":
+                  print(f"::warning title=release::{pkg} {version} was prepared before per-package "
+                        f"tags (tag_format {tag_format!r}); not releasing it")
+                  continue
+              tag = f"{pkg}-v{version}"
+              try:
+                  tagged = git("rev-parse", "--verify", "-q", f"refs/tags/{tag}^{{commit}}")
+              except subprocess.CalledProcessError:
+                  tagged = ""
+              if tagged and tagged != sha:
+                  print(f"::error title=release::{tag} already points at {tagged}, not {sha}")
+                  sys.exit(1)
+              if on_pypi(pkg, version):
+                  print(f"::notice title=release::{pkg} {version} is already on PyPI; nothing to do")
+                  continue
+              releases.append({"package": pkg, "version": version, "tag": tag, "sha": sha})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"releases={json.dumps(releases)}\n")
+          print(json.dumps(releases, indent=2))
+          PY
+
+  build:
+    name: "Build ${{ matrix.release.package }} ${{ matrix.release.version }}"
+    needs: plan
+    if: needs.plan.outputs.releases != '[]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.plan.outputs.releases) }}
+    env:
+      PKG: ${{ matrix.release.package }}
+      VERSION: ${{ matrix.release.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.mcp-release.outputs.tag }}
+          ref: ${{ matrix.release.sha }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
 
-      - run: uv sync
-        working-directory: packages/resq-mcp
-      - run: uv build
-        working-directory: packages/resq-mcp
-      - run: uv run twine check dist/*
-        working-directory: packages/resq-mcp
+      - name: Build
+        run: uv build --directory "packages/${PKG}" --out-dir "${GITHUB_WORKSPACE}/dist"
+
+      # The sdist may carry only src/, README.md, LICENSE, pyproject.toml, the
+      # generated PKG-INFO, and .gitignore (hatchling copies the repository's
+      # root .gitignore into every sdist, and the allowlist cannot drop it).
+      # Anything else stops the release here. twine 6.1 rejects the
+      # Metadata-Version 2.5 that hatchling now writes; 7.0.0 reads it.
+      - name: Check the dists
+        run: |
+          set -euo pipefail
+          mod="${PKG//-/_}"
+          sdist="dist/${mod}-${VERSION}.tar.gz"
+          wheel="dist/${mod}-${VERSION}-py3-none-any.whl"
+          test -f "$sdist" && test -f "$wheel" || { ls -l dist; echo "::error::expected ${sdist} and ${wheel}"; exit 1; }
+          uvx --from 'twine==7.0.0' twine check --strict dist/*
+          extra=$(tar -tzf "$sdist" | sed 's#^[^/]*/##' | grep -v '/$' \
+                    | grep -vxE 'PKG-INFO|pyproject\.toml|README\.md|LICENSE|\.gitignore|src/.+' || true)
+          if [ -n "$extra" ]; then
+            echo "::error::the sdist carries files outside its allowlist:"; printf '%s\n' "$extra"; exit 1
+          fi
+
+      # The GitHub release body. A reviewed file at
+      # packages/<pkg>/release-notes/<version>.md wins; without one, the body
+      # is this version's section of the package changelog. Either way the
+      # body is checked here, before anything is uploaded, by
+      # .github/scripts/check-release-notes.py: no repository-at-commit
+      # references anywhere, and no denied or style-listed terms in prose
+      # outside backticks. The log reports line numbers only, never the text.
+      - name: Prepare the release notes
+        run: |
+          set -euo pipefail
+          curated="packages/${PKG}/release-notes/${VERSION}.md"
+          mkdir -p notes
+          if [ -f "$curated" ]; then
+            cp "$curated" notes/notes.md
+            echo "release notes: ${curated}"
+          else
+            awk -v h="## v${VERSION} " 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' \
+              "packages/${PKG}/CHANGELOG.md" > notes/notes.md
+            echo "release notes: the v${VERSION} section of packages/${PKG}/CHANGELOG.md"
+          fi
+          if [ ! -s notes/notes.md ]; then
+            echo "::error title=release::no release notes found for ${PKG} ${VERSION}"
+            exit 1
+          fi
+          if ! python3 .github/scripts/check-release-notes.py notes/notes.md; then
+            echo "::error title=release::the release notes for ${PKG} ${VERSION} contain text that must stay out of a public release body (lines above); add ${curated} without it"
+            exit 1
+          fi
+
+      - name: Say whether this run will upload
+        if: vars.PYPI_PUBLISH_ENABLED != 'true'
+        run: echo "::notice title=release::PYPI_PUBLISH_ENABLED is not 'true'; ${PKG} ${VERSION} is built and checked but will not be tagged or uploaded"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mcp-dist
-          path: packages/resq-mcp/dist/
+          name: dist-${{ matrix.release.package }}
+          path: dist/
+          if-no-files-found: error
 
-  # SPDX JSON SBOM of the released package source (its uv.lock graph),
-  # attached to the GitHub Release; build provenance for the dists and SBOM.
-  mcp-attest:
-    name: "mcp: SBOM and attestation"
-    needs: [mcp-release, mcp-build]
-    if: needs.mcp-release.outputs.released == 'true'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes-${{ matrix.release.package }}
+          path: notes/
+          if-no-files-found: error
+
+  # SPDX JSON SBOM of the package source (its uv.lock graph), and build
+  # provenance for the dists and the SBOM.
+  attest:
+    name: "Attest ${{ matrix.release.package }} ${{ matrix.release.version }}"
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
-      contents: write # attach the SBOM to the GitHub release
+      contents: read
       id-token: write # sign the provenance attestation
       attestations: write # store the provenance attestation
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ needs.mcp-release.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.plan.outputs.releases) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.mcp-release.outputs.tag }}
+          ref: ${{ matrix.release.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: mcp-dist
+          name: dist-${{ matrix.release.package }}
           path: dist/
 
       - name: Generate the SBOM (SPDX JSON)
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          path: packages/resq-mcp
+          path: packages/${{ matrix.release.package }}
           format: spdx-json
-          output-file: resq-mcp-${{ needs.mcp-release.outputs.version }}.spdx.json
-          # The last step attaches it to the release.
+          output-file: sbom/${{ matrix.release.package }}-${{ matrix.release.version }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
 
@@ -129,228 +282,112 @@ jobs:
         with:
           subject-path: |
             dist/*
-            resq-mcp-*.spdx.json
-
-      - name: Attach the SBOM to the GitHub release
-        # The tag is passed via env, never `${{ }}` inside run:. A re-run keeps
-        # an SBOM already attached (the run that uploaded it attested it)
-        # rather than deleting it before the replacement is up.
-        run: |
-          set -euo pipefail
-          attached=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          for f in resq-mcp-[0-9]*.spdx.json; do
-            if grep -qxF "$f" <<<"$attached"; then
-              echo "keep: $f is already attached"
-            else
-              gh release upload "$TAG" "$f"
-            fi
-          done
-
-  mcp-publish:
-    name: "mcp: Publish to PyPI"
-    needs: [mcp-release, mcp-build, mcp-attest]
-    if: needs.mcp-release.outputs.released == 'true'
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: mcp-dist
-          path: dist/
-
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-
-  mcp-docker:
-    name: "mcp: Docker"
-    needs: [mcp-release, mcp-publish]
-    if: needs.mcp-release.outputs.released == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write # attach the image SBOM to the GitHub release
-      packages: write
-      id-token: write # sign the image provenance attestation
-      attestations: write # store the image provenance attestation
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ needs.mcp-release.outputs.tag }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.mcp-release.outputs.tag }}
-          persist-credentials: false
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: push
-        with:
-          context: packages/resq-mcp
-          file: packages/resq-mcp/Dockerfile
-          push: true
-          tags: |
-            ghcr.io/resq-software/mcp:latest
-            ghcr.io/resq-software/mcp:${{ needs.mcp-release.outputs.version }}
-
-      - name: Generate the image SBOM (SPDX JSON)
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: ghcr.io/resq-software/mcp@${{ steps.push.outputs.digest }}
-          format: spdx-json
-          output-file: resq-mcp-image-${{ needs.mcp-release.outputs.version }}.spdx.json
-          # The last step attaches it to the release.
-          upload-artifact: false
-          upload-release-assets: false
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ghcr.io/resq-software/mcp
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-
-      - name: Attach the image SBOM to the GitHub release
-        # The tag is passed via env, never `${{ }}` inside run:. A re-run keeps
-        # an SBOM already attached (the run that uploaded it attested it)
-        # rather than deleting it before the replacement is up.
-        run: |
-          set -euo pipefail
-          attached=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          for f in resq-mcp-image-*.spdx.json; do
-            if grep -qxF "$f" <<<"$attached"; then
-              echo "keep: $f is already attached"
-            else
-              gh release upload "$TAG" "$f"
-            fi
-          done
-
-  # ━━━ resq-dsa ━━━
-
-  dsa-release:
-    name: "dsa: Semantic Release"
-    runs-on: ubuntu-latest
-    concurrency: release-dsa
-    permissions:
-      contents: write
-    outputs:
-      released: ${{ steps.release.outputs.released }}
-      version: ${{ steps.release.outputs.version }}
-      tag: ${{ steps.release.outputs.tag }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
-          persist-credentials: false
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          python-version: "3.13"
-
-      - name: Python Semantic Release
-        id: release
-        uses: python-semantic-release/python-semantic-release@b700dbeb1f431a0fcc30a79f3f0869407fe07278 # v10.7.0
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          directory: packages/resq-dsa
-
-  dsa-build:
-    name: "dsa: Build"
-    needs: dsa-release
-    if: needs.dsa-release.outputs.released == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.dsa-release.outputs.tag }}
-          persist-credentials: false
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          python-version: "3.13"
-
-      - run: uv build
-        working-directory: packages/resq-dsa
+            sbom/*.spdx.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsa-dist
-          path: packages/resq-dsa/dist/
+          name: sbom-${{ matrix.release.package }}
+          path: sbom/
+          if-no-files-found: error
 
-  # SPDX JSON SBOM of the released package source (its uv.lock graph),
-  # attached to the GitHub Release; build provenance for the dists and SBOM.
-  dsa-attest:
-    name: "dsa: SBOM and attestation"
-    needs: [dsa-release, dsa-build]
-    if: needs.dsa-release.outputs.released == 'true'
+  # The only job that changes anything outside this run. It tags first and
+  # uploads second, so a tag failure leaves PyPI untouched. A re-run finds its
+  # own tag at the same commit and carries on to the upload.
+  publish:
+    name: "Publish ${{ matrix.release.package }} ${{ matrix.release.version }}"
+    needs: [plan, attest]
+    if: vars.PYPI_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/${{ matrix.release.package }}/${{ matrix.release.version }}/
+    concurrency:
+      group: publish-${{ matrix.release.package }}
+      cancel-in-progress: false
     permissions:
-      contents: write # attach the SBOM to the GitHub release
-      id-token: write # sign the provenance attestation
-      attestations: write # store the provenance attestation
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ needs.dsa-release.outputs.tag }}
+      contents: write # create the release tag
+      id-token: write # PyPI trusted publishing
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.plan.outputs.releases) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.dsa-release.outputs.tag }}
-          persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dsa-dist
-          path: dist/
-
-      - name: Generate the SBOM (SPDX JSON)
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          path: packages/resq-dsa
-          format: spdx-json
-          output-file: resq-dsa-${{ needs.dsa-release.outputs.version }}.spdx.json
-          # The last step attaches it to the release.
-          upload-artifact: false
-          upload-release-assets: false
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/*
-            resq-dsa-*.spdx.json
-
-      - name: Attach the SBOM to the GitHub release
-        # The tag is passed via env, never `${{ }}` inside run:. A re-run keeps
-        # an SBOM already attached (the run that uploaded it attested it)
-        # rather than deleting it before the replacement is up.
+      - name: Tag the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ matrix.release.tag }}
+          SHA: ${{ matrix.release.sha }}
         run: |
           set -euo pipefail
-          attached=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          for f in resq-dsa-*.spdx.json; do
-            if grep -qxF "$f" <<<"$attached"; then
-              echo "keep: $f is already attached"
-            else
-              gh release upload "$TAG" "$f"
+          if existing=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" --jq '.object.sha' 2>/dev/null); then
+            if [ "$existing" = "$SHA" ]; then
+              echo "${TAG} already points at ${SHA}"
+              exit 0
             fi
-          done
+            echo "::error title=release::${TAG} exists at ${existing}, not ${SHA}"
+            exit 1
+          fi
+          gh api "repos/${REPO}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${SHA}" > /dev/null
+          echo "created ${TAG} at ${SHA}"
 
-  dsa-publish:
-    name: "dsa: Publish to PyPI"
-    needs: [dsa-release, dsa-build, dsa-attest]
-    if: needs.dsa-release.outputs.released == 'true'
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dsa-dist
+          name: dist-${{ matrix.release.package }}
           path: dist/
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
+  github-release:
+    name: "GitHub release ${{ matrix.release.package }} ${{ matrix.release.version }}"
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and attach its assets
+      actions: write # start api-docs.yml for the new tag
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.plan.outputs.releases) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PKG: ${{ matrix.release.package }}
+      VERSION: ${{ matrix.release.version }}
+      TAG: ${{ matrix.release.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.release.package }}
+          path: assets/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-${{ matrix.release.package }}
+          path: assets/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes-${{ matrix.release.package }}
+          path: notes/
+
+      # The body was prepared and checked in the build job. A re-run keeps a
+      # release that already exists and attaches only missing assets.
+      - name: Create the GitHub release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            attached=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            for f in assets/*; do
+              if grep -qxF "$(basename "$f")" <<<"$attached"; then
+                echo "keep: $(basename "$f") is already attached"
+              else
+                gh release upload "$TAG" "$f"
+              fi
+            done
+          else
+            gh release create "$TAG" --verify-tag --title "${PKG} ${VERSION}" --notes-file notes/notes.md assets/*
+          fi
+
+      - name: Start the API docs for this tag
+        run: gh workflow run api-docs.yml --ref main -f ref="$TAG"
